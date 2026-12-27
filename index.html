@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Из рук в руки</title>
+<style>
+:root{--bg:#eaf0f6;--card:#fff;--ink:#14263d;--mute:#5a6b82;--line:#c5d2e2;--acc:#1457d9}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1b2d;--card:#18283f;--ink:#e8eef8;--mute:#9db0ca;--line:#304562;--acc:#6ea2ff;color-scheme:dark}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+main{max-width:560px;margin:auto;padding:32px 16px}
+h1{font-size:2rem;margin:0 0 4px}
+p{color:var(--mute);margin:0 0 20px}
+#drop{display:block;border:2px dashed var(--acc);border-radius:16px;padding:40px 16px;text-align:center;cursor:pointer}
+#drop.over,#drop:focus-within{background:var(--card)}
+#pick{opacity:0;position:absolute;width:1px}
+ul{list-style:none;padding:0}
+li{display:flex;gap:12px;align-items:center;justify-content:space-between;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:12px;margin-bottom:8px;overflow-wrap:anywhere}
+small{display:block;color:var(--mute)}
+button{background:var(--acc);color:var(--bg);border:0;border-radius:8px;padding:10px 14px;font:inherit;cursor:pointer;white-space:nowrap}
+button:disabled{opacity:.5}
+input[type=text]{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--ink);margin-bottom:8px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>Из рук в руки</h1>
+<p>Файлы идут напрямую между компьютерами и нигде не сохраняются по дороге. Не закрывайте вкладку, пока друг не скачает.</p>
+<label id="drop">Перетащите файлы сюда или нажмите, чтобы выбрать<input type="file" id="pick" multiple></label>
+<div id="share" hidden>
+  <p>Отправьте эту ссылку получателю:</p>
+  <input type="text" id="link" readonly>
+  <button id="copy">Скопировать ссылку</button>
+</div>
+<ul id="list"></ul>
+<p id="status" role="status">Подключение…</p>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/peerjs/1.5.4/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const say = t => $('status').textContent = t;
+const size = n => n < 1048576 ? (n/1024).toFixed(1)+' КБ' : n < 1073741824 ? (n/1048576).toFixed(1)+' МБ' : (n/1073741824).toFixed(2)+' ГБ';
+const hostId = location.hash.slice(1);
+const files = [], guests = new Set();
+const peer = new Peer();
+
+peer.on('error', e => say(e.type === 'peer-unavailable'
+  ? 'Отправитель не в сети. Попросите открыть вкладку и прислать новую ссылку.'
+  : 'Ошибка соединения: ' + e.type + '. Обновите страницу.'));
+
+function row(name, bytes) {
+  const li = document.createElement('li'), box = document.createElement('div'), info = document.createElement('small');
+  box.textContent = name;
+  info.textContent = size(bytes);
+  box.append(info);
+  li.append(box);
+  $('list').append(li);
+  return {li, info};
+}
+
+/* Отправитель */
+const listMsg = () => JSON.stringify({t:'list', files: files.map((f,i) => ({id:i, name:f.name, size:f.size}))});
+
+function add(list) {
+  for (const f of list) { files.push(f); row(f.name, f.size); }
+  guests.forEach(c => c.send(listMsg()));
+}
+
+async function sendFile(c, f) {
+  const dc = c.dataChannel, step = 65536;
+  for (let at = 0; at < f.size; at += step) {
+    while (c.open && dc.bufferedAmount > 4e6) await new Promise(r => setTimeout(r, 30));
+    if (!c.open) return;
+    c.send(await f.slice(at, at + step).arrayBuffer());
+  }
+  c.send(JSON.stringify({t:'end'}));
+}
+
+/* Получатель */
+let conn, job = null, chain = Promise.resolve();
+const busy = on => document.querySelectorAll('li button').forEach(b => b.disabled = on);
+
+async function download(meta, info) {
+  let out = null;
+  if (window.showSaveFilePicker) {
+    try {
+      const handle = await showSaveFilePicker({suggestedName: meta.name});
+      out = await handle.createWritable();
+    } catch (e) { return; }
+  }
+  job = {meta, info, out, parts: [], got: 0};
+  busy(true);
+  conn.send(JSON.stringify({t:'get', id: meta.id}));
+}
+
+async function receive(data) {
+  if (typeof data === 'string') {
+    const msg = JSON.parse(data);
+    if (msg.t === 'list') {
+      // список только растёт, поэтому добавляем новые строки
+      msg.files.slice($('list').children.length).forEach(meta => {
+        const {li, info} = row(meta.name, meta.size), b = document.createElement('button');
+        b.textContent = 'Скачать';
+        b.disabled = !!job;
+        b.onclick = () => download(meta, info);
+        li.append(b);
+      });
+      say('Соединено. Выберите, что скачать.');
+    } else if (msg.t === 'end' && job) {
+      if (job.out) await job.out.close();
+      else {
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob(job.parts));
+        a.download = job.meta.name;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+      }
+      job.info.textContent = 'Скачано';
+      job = null;
+      busy(false);
+    }
+  } else if (job) {
+    if (job.out) await job.out.write(data); else job.parts.push(data);
+    job.got += data.byteLength;
+    job.info.textContent = 'Скачивается: ' + Math.floor(job.got / job.meta.size * 100) + '%';
+  }
+}
+
+peer.on('open', id => {
+  if (hostId) {
+    say('Ищем отправителя…');
+    conn = peer.connect(hostId, {reliable: true, serialization: 'raw'});
+    conn.on('data', d => chain = chain.then(() => receive(d)).catch(() => say('Не удалось сохранить файл. Обновите страницу.')));
+    conn.on('close', () => say('Отправитель отключился.'));
+  } else {
+    $('link').value = location.href.split('#')[0] + '#' + id;
+    $('share').hidden = false;
+    say('Готово. Ждём получателя.');
+  }
+});
+
+if (hostId) {
+  $('drop').hidden = true;
+} else {
+  peer.on('connection', c => {
+    c.on('open', () => { guests.add(c); c.send(listMsg()); say('Получателей онлайн: ' + guests.size); });
+    c.on('data', d => { const m = JSON.parse(d); if (m.t === 'get' && files[m.id]) sendFile(c, files[m.id]); });
+    c.on('close', () => { guests.delete(c); say('Получателей онлайн: ' + guests.size); });
+  });
+  $('pick').onchange = e => { add(e.target.files); e.target.value = ''; };
+  const drop = $('drop');
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); add(e.dataTransfer.files); };
+  $('copy').onclick = () => {
+    $('link').select();
+    navigator.clipboard.writeText($('link').value).then(() => say('Ссылка скопирована.'), () => say('Скопируйте ссылку из поля вручную.'));
+  };
+}
+window.onhashchange = () => location.reload();
+</script>
+</body>
+</html>
